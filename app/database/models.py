@@ -6,7 +6,7 @@ from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, fu
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.database.db import base
+from app.database.db import Base
 
 
 class KYCStatus(str, Enum):
@@ -21,14 +21,14 @@ class UserStatus(str, Enum):
     SUSPENDED = "suspended"
 
 
-class Users(base):
+class Users(Base):
     __tablename__ = "users"
     __table_args__ = {'extend_existing': True}
 
-    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
-    email: Mapped[str | None] = mapped_column(
-        String, nullable=False, unique=True, index=True
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
     )
+    email: Mapped[str] = mapped_column(String, nullable=True, unique=True, index=True)
     name: Mapped[str] = mapped_column(String, nullable=False, unique=True)
     password_hash: Mapped[str] = mapped_column(String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -47,7 +47,7 @@ class Users(base):
     )
 
 
-class RefreshTokens(base):
+class RefreshTokens(Base):
     __tablename__ = "refresh_tokens"
     __table_args__ = (
         Index('ix_refresh_user_jti', 'user_id', 'jti'),
