@@ -1,6 +1,7 @@
 import asyncio
 
 import redis.asyncio as redis
+
 from app.config import settings
 from app.utils.logger import logger
 
@@ -17,19 +18,22 @@ async def get_redis() -> redis.Redis:
             decode_responses=True,
         )
 
-        # Check Redis availability
-        for i in range(10):
-            try:
-                await _redis.ping()
-                logger.info("✅ Redis connected successfully")
-                break
-            except Exception:
-                logger.warning(f"🔄 Redis unavailable ({i + 1}/10), waiting...")
-                await asyncio.sleep(0.5)
-        else:
-            raise RuntimeError("Redis is unavailable after 10 attempts")
-
     return _redis
+
+
+async def wait_for_redis(timeout_secs=30):
+    start = asyncio.get_event_loop().time()
+    while True:
+        try:
+            await (await get_redis()).ping()
+            logger.info("✅ Redis is ready")
+            return
+        except Exception as e:
+            if asyncio.get_event_loop().time() - start > timeout_secs:
+                raise RuntimeError("Redis not ready after 30 seconds") from e
+
+            logger.info("Waiting for Redis...")
+            await asyncio.sleep(1)
 
 
 async def close_redis() -> None:
