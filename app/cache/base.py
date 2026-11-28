@@ -1,7 +1,7 @@
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
-from redis import RedisError
+from redis.exceptions import ConnectionError, RedisError, TimeoutError
 
 from app.core.exceptions import CacheConnectionError, CacheError, CacheOperationError
 
@@ -14,20 +14,19 @@ async def safe_cache(
     log,
     fallback: T | None = None,
     ignore: bool = True,
-
 ) -> T | None:
     try:
         return await op(*args)
     except (ConnectionError, TimeoutError):
-        log.exception("connection_failed", ignore=ignore)
+        log.exception("failed", reason='connection_error', ignore=ignore)
         if not ignore:
             raise CacheConnectionError()
     except RedisError:
-        log.exception("operation_failed", ignore=ignore)
+        log.exception("failed", reason='operation_error', ignore=ignore)
         if not ignore:
             raise CacheOperationError()
     except Exception:
-        log.exception("unknown_error", ignore=ignore)
+        log.exception('failed', reason="unknown_error", ignore=ignore)
         if not ignore:
             raise CacheError()
     return fallback
