@@ -1,7 +1,7 @@
-from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+
+from pydantic import BaseModel, Field
 
 
 class CheckUserRequest(BaseModel):
@@ -15,35 +15,11 @@ class VerifyCodeRequest(BaseModel):
 
 class LoginRequest(BaseModel):
     verification_id: UUID
-    password: str = Field(..., min_length=6)
-
+    password: str = Field(..., min_length=8, max_length=30)
+    device_id: str
 
 class RegistrationRequest(BaseModel):
     verification_id: UUID
     name: str = Field(..., min_length=3)
     password: str = Field(..., min_length=6)
-
-
-class RefreshTokenCacheDTO(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, from_attributes=True)
-
-    user_id: str
-    jti: str
-    iat: datetime
-    exp: datetime
-    role: str | None = None
-    device_id: str | None = None
-    revoked: bool | None = False
-
-
-class UserCacheDTO(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, from_attributes=True)
-
-    user_id: str
-    email: str | None = None
-    name: str
-    avatar: str | None = ""
-    phone: str | None = None
-    kyc_status: str = "not_verified"
-    status: str = "active"
-    created_at: datetime | None = None
+    device_id: str

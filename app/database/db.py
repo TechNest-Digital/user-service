@@ -1,26 +1,32 @@
 import asyncio
 
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase  # <-- импортируем современный класс
+from sqlalchemy import text, URL
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import DeclarativeBase  
 
 from app.config import settings
 from app.utils.logger import logger
 
-DATABASE_URL = f'postgresql+asyncpg://{settings.POSTGRES_USER}:{settings.POSTGRES_PASSWORD}@{settings.POSTGRES_SERVER}:5432/{settings.DATABASE}'
-
+DATABASE_URL = URL.create(
+    drivername='postgresql+asyncpg',
+    username=settings.POSTGRES_USER,
+    password=settings.POSTGRES_PASSWORD,
+    host=settings.POSTGRES_SERVER,
+    port=int(settings.POSTGRES_PORT),
+    database=settings.POSTGRES_DB,
+)
 engine = create_async_engine(
     DATABASE_URL,
     pool_size=20,
     max_overflow=0,
     pool_timeout=40,
     echo=False,
+    hide_parameters=True,
 )
 
-async_session = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+async_session = async_sessionmaker(engine, expire_on_commit=False)
 
 
-# Современный базовый класс с идеальной поддержкой типов
 class Base(DeclarativeBase):
     pass
 
@@ -31,7 +37,7 @@ async def get_db():
 
 
 async def wait_for_db(timeout_secs=30):
-    start = asyncio.get_event_loop().time()
+    start = asyncio.get_running_loop().time()
 
     while True:
         try:
@@ -40,8 +46,8 @@ async def wait_for_db(timeout_secs=30):
                 logger.info("Database is ready")
                 return
         except Exception as e:
-            if asyncio.get_event_loop().time() - start > timeout_secs:
-                raise RuntimeError("Database not ready after 30 seconds") from e
+            if asyncio.get_running_loop().time() - start > timeout_secs:
+                raise RuntimeError(f"Database not ready after {timeout_secs} seconds") from e
 
             logger.info("Waiting for database...")
             await asyncio.sleep(1)
