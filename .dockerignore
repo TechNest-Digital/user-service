@@ -1,0 +1,47 @@
+# --- VCS / IDE ---
+.git
+.gitignore
+.idea
+.vscode
+*.iml
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.eggs/
+
+# --- Виртуальные окружения ---
+venv/
+.venv/
+env/
+ENV/
+.pdm-python
+
+# --- Логи и кэши рантайма ---
+logs/
+*.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# --- Документация ---
+README.md
+docs/
+*.md
+
+# --- Сам Docker ---
+Dockerfile
+.dockerignore
+docker-compose*.yml
+
+# --- OS ---
+.DS_Store
+Thumbs.db
