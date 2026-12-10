@@ -11,7 +11,6 @@ from sqlalchemy import (
     String,
     false,
     func,
-    null,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -93,4 +92,3 @@ class RefreshTokens(Base):
     family_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), default=uuid.uuid4, nullable=False
     )
-    

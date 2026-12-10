@@ -6,7 +6,6 @@ import pytest
 from jwt import ExpiredSignatureError, InvalidTokenError
 
 from app.core.exceptions import (
-    CacheOperationError,
     DBError,
     TokenExpired,
     TokenInvalid,
@@ -20,17 +19,12 @@ from app.schemas.session import TokensDTO
 from app.utils.jwt import JWTOperations
 from tests.factories import make_token
 
-# Unit-тесты TokenService: repo, cache и JWT заменены моками.
-# Реальные Postgres/Redis/JWT проверяются в *_integration.py.
+# Unit-тесты TokenService: repo и JWT заменены моками.
+# Реальные Postgres/JWT проверяются в *_integration.py.
 pytestmark = [pytest.mark.unit]
 
 REFRESH_LIFETIME = 1800
 ACCESS_LIFETIME = 300
-
-
-@pytest.fixture
-def cache_mock() -> AsyncMock:
-    return AsyncMock()
 
 
 @pytest.fixture
@@ -44,9 +38,8 @@ def jwt_mock() -> Mock:
 
 
 @pytest.fixture
-def service(cache_mock, repo_mock, jwt_mock) -> TokenService:
+def service(repo_mock, jwt_mock) -> TokenService:
     return TokenService(
-        cache=cache_mock,
         repo=repo_mock,
         jwt=jwt_mock,
         refresh_lifetime=REFRESH_LIFETIME,
@@ -81,9 +74,9 @@ def _find_log(records: list[dict], *, action: str, reason: str) -> dict:
 
 
 async def test_issue_tokens_saves_session_and_returns_pair(
-    service, repo_mock, cache_mock, jwt_mock, user_id
+    service, repo_mock, jwt_mock, user_id
 ):
-    # Сервис должен собрать DTO, записать его в БД и кэш, а наружу отдать пару.
+    # Сервис должен собрать DTO, записать его в БД, а наружу отдать пару.
     jwt_mock.create.side_effect = ["access-jwt", "refresh-jwt"]
 
     result = await service.issue_tokens(user_id, device_id="device-1")
@@ -98,7 +91,6 @@ async def test_issue_tokens_saves_session_and_returns_pair(
 
     repo_mock.add.assert_awaited_once_with(dto)
     repo_mock.commit.assert_awaited_once()
-    cache_mock.add.assert_awaited_once_with(dto)
 
     access_claims = jwt_mock.create.call_args_list[0].args[0]
     refresh_claims = jwt_mock.create.call_args_list[1].args[0]
@@ -126,25 +118,22 @@ async def test_issue_tokens_without_device(service, repo_mock, jwt_mock, user_id
     assert jwt_mock.create.call_args_list[1].args[0]["device_id"] is None
 
 
-async def test_issue_tokens_does_not_touch_cache_if_commit_fails(
-    service, repo_mock, cache_mock, user_id
+async def test_issue_tokens_commit_failure_does_not_write_to_db(
+    service, repo_mock, user_id
 ):
-    # БД — источник истины: если commit упал, в кэш ничего не пишем.
+    # Если commit упал, запись не фиксируется.
     repo_mock.commit.side_effect = DBError()
 
     with pytest.raises(DBError):
         await service.issue_tokens(user_id, device_id="device-1")
 
     repo_mock.add.assert_awaited_once()
-    cache_mock.add.assert_not_awaited()
 
 
 # --- rotate ----------------------------------------------------------------
 
 
-async def test_rotate_updates_jti_in_place(
-    service, cache_mock, repo_mock, jwt_mock, active_token
-):
+async def test_rotate_updates_jti_in_place(service, repo_mock, jwt_mock, active_token):
     # Ротация не создаёт новую строку: она двигает jti у той же семьи.
     repo_mock.rotate_jti.return_value = True
     jwt_mock.create.side_effect = ["access-jwt", "refresh-jwt"]
@@ -164,9 +153,7 @@ async def test_rotate_updates_jti_in_place(
     repo_mock.find_by_jti.assert_not_awaited()
 
 
-async def test_rotate_keeps_family_id(
-    service, repo_mock, jwt_mock, active_token
-):
+async def test_rotate_keeps_family_id(service, repo_mock, jwt_mock, active_token):
     # Меняется голова семьи, family_id остаётся прежним.
     repo_mock.rotate_jti.return_value = True
     jwt_mock.create.side_effect = ["access-jwt", "refresh-jwt"]
@@ -203,104 +190,34 @@ async def test_issue_tokens_sets_family_created_at(service, repo_mock, jwt_mock)
     assert dto.family_created_at == dto.iat.replace(microsecond=0)
 
 
-async def test_rotate_replaces_cache_entry(
-    service, cache_mock, repo_mock, jwt_mock, active_token
-):
-    # Ключ кэша общий на семью, но порядок тот же: чистим до commit,
-    # пишем после, чтобы при ошибке коммита не осталось новой головы.
-    repo_mock.rotate_jti.return_value = True
-    jwt_mock.create.side_effect = ["access-jwt", "refresh-jwt"]
-
-    await service.rotate(active_token)
-
-    cache_mock.delete.assert_awaited_once_with(active_token, ignore=False)
-    cache_mock.add.assert_awaited_once()
-    new_dto = cache_mock.add.call_args.args[0]
-    assert new_dto.jti != active_token.jti
-    assert new_dto.family_id == active_token.family_id
-
-
-async def test_rotate_revoked_token_raises(service, cache_mock, repo_mock):
-    # UPDATE не сработал, в кэше пусто, а в БД строка есть и revoked:
-    # это отозванная сессия, а не пропавший токен.
+async def test_rotate_revoked_token_raises(service, repo_mock):
+    # UPDATE не сработал, в БД строка есть и revoked:
+    # это отозванная сессия.
     revoked = make_token(revoked=True)
     repo_mock.rotate_jti.return_value = False
-    cache_mock.get.return_value = None
     repo_mock.find_by_jti.return_value = revoked
 
     with pytest.raises(TokenRevoked):
         await service.rotate(revoked)
 
     repo_mock.add.assert_not_awaited()
-    cache_mock.delete.assert_not_awaited()
-    cache_mock.add.assert_not_awaited()
 
 
-async def test_rotate_missing_token_raises_not_found(
-    service, cache_mock, repo_mock, active_token
-):
+async def test_rotate_missing_token_raises_not_found(service, repo_mock, active_token):
     # UPDATE не сработал и строки нет: jti неизвестен (или уже ротирован).
     repo_mock.rotate_jti.return_value = False
-    cache_mock.get.return_value = None
     repo_mock.find_by_jti.return_value = None
 
     with pytest.raises(TokenNotFound):
         await service.rotate(active_token)
 
     repo_mock.add.assert_not_awaited()
-    cache_mock.delete.assert_not_awaited()
-
-
-async def test_rotate_writes_cache_in_order(
-    service, cache_mock, repo_mock, jwt_mock, active_token
-):
-    # Порядок важен: старый ключ убираем до commit, новый пишем после.
-    order = []
-
-    async def mark_update(**kwargs):
-        order.append("update")
-        return True
-
-    async def mark_commit():
-        order.append("commit")
-
-    async def mark_add(dto):
-        order.append("cache_add")
-
-    def mark_delete(*args, **kwargs):
-        order.append("cache_delete")
-
-    repo_mock.rotate_jti.side_effect = mark_update
-    repo_mock.commit.side_effect = mark_commit
-    cache_mock.add.side_effect = mark_add
-    cache_mock.delete.side_effect = mark_delete
-    jwt_mock.create.side_effect = ["access-jwt", "refresh-jwt"]
-
-    await service.rotate(active_token)
-
-    assert order == ["update", "cache_delete", "commit", "cache_add"]
-
-
-async def test_rotate_cache_delete_error_propagates(
-    service, cache_mock, repo_mock, jwt_mock, active_token
-):
-    # delete с ignore=False: сбой Redis должен дойти до вызывающего кода,
-    # а commit — не состояться.
-    repo_mock.rotate_jti.return_value = True
-    jwt_mock.create.side_effect = ["access-jwt", "refresh-jwt"]
-    cache_mock.delete.side_effect = CacheOperationError()
-
-    with pytest.raises(CacheOperationError):
-        await service.rotate(active_token)
-
-    repo_mock.commit.assert_not_awaited()
-    cache_mock.add.assert_not_awaited()
 
 
 async def test_rotate_commit_error_propagates(
-    service, cache_mock, repo_mock, jwt_mock, active_token
+    service, repo_mock, jwt_mock, active_token
 ):
-    # Если commit упал, новый ключ в кэш не пишем: БД — источник истины.
+    # Если commit упал после успешного UPDATE, ошибка идёт наверх.
     repo_mock.rotate_jti.return_value = True
     jwt_mock.create.side_effect = ["access-jwt", "refresh-jwt"]
     repo_mock.commit.side_effect = DBError()
@@ -308,7 +225,136 @@ async def test_rotate_commit_error_propagates(
     with pytest.raises(DBError):
         await service.rotate(active_token)
 
-    cache_mock.add.assert_not_awaited()
+
+# --- revoke_token ----------------------------------------------------------
+
+
+async def test_revoke_token_success(service, repo_mock, user_id):
+    # Успешный отзыв: revoke_single вернул True, commit вызван.
+    repo_mock.revoke_single.return_value = True
+
+    await service.revoke_token(user_id, family_id=uuid4())
+
+    repo_mock.revoke_single.assert_awaited_once()
+    repo_mock.commit.assert_awaited_once()
+
+
+async def test_revoke_token_not_found_raises(service, repo_mock, user_id):
+    # revoke_single вернул False — токен не нашёлся или уже отозван.
+    family_id = uuid4()
+    repo_mock.revoke_single.return_value = False
+
+    with pytest.raises(TokenNotFound):
+        await service.revoke_token(user_id, family_id)
+
+    repo_mock.revoke_single.assert_awaited_once_with(user_id, family_id)
+    repo_mock.commit.assert_not_awaited()
+
+
+async def test_revoke_token_db_error_propagates(service, repo_mock, user_id):
+    # Ошибка БД при revoke_single должна дойти до вызывающего кода.
+    repo_mock.revoke_single.side_effect = DBError()
+
+    with pytest.raises(DBError):
+        await service.revoke_token(user_id, family_id=uuid4())
+
+    repo_mock.commit.assert_not_awaited()
+
+
+async def test_revoke_token_commit_error_propagates(service, repo_mock, user_id):
+    # revoke_single прошёл, но commit упал — ошибка идёт наверх.
+    repo_mock.revoke_single.return_value = True
+    repo_mock.commit.side_effect = DBError()
+
+    with pytest.raises(DBError):
+        await service.revoke_token(user_id, family_id=uuid4())
+
+    repo_mock.revoke_single.assert_awaited_once()
+
+
+# --- revoke_all ------------------------------------------------------------
+
+
+async def test_revoke_all_success(service, repo_mock, user_id):
+    # Успешный массовый отзыв: revoke_by_user_id вернул > 0.
+    repo_mock.revoke_by_user_id.return_value = 3
+
+    await service.revoke_all(user_id)
+
+    repo_mock.revoke_by_user_id.assert_awaited_once_with(user_id, None)
+    repo_mock.commit.assert_awaited_once()
+
+
+async def test_revoke_all_keeps_family(service, repo_mock, user_id):
+    # keep_family_id передаётся в репозиторий.
+    keep = uuid4()
+    repo_mock.revoke_by_user_id.return_value = 2
+
+    await service.revoke_all(user_id, keep_family_id=keep)
+
+    repo_mock.revoke_by_user_id.assert_awaited_once_with(user_id, keep)
+    repo_mock.commit.assert_awaited_once()
+
+
+async def test_revoke_all_nothing_to_revoke_raises(service, repo_mock, user_id):
+    # revoke_by_user_id вернул 0 — отзывать нечего.
+    repo_mock.revoke_by_user_id.return_value = 0
+
+    with pytest.raises(TokenNotFound):
+        await service.revoke_all(user_id)
+
+    repo_mock.commit.assert_not_awaited()
+
+
+async def test_revoke_all_db_error_propagates(service, repo_mock, user_id):
+    # Ошибка БД при revoke_by_user_id должна дойти до вызывающего кода.
+    repo_mock.revoke_by_user_id.side_effect = DBError()
+
+    with pytest.raises(DBError):
+        await service.revoke_all(user_id)
+
+    repo_mock.commit.assert_not_awaited()
+
+
+async def test_revoke_all_commit_error_propagates(service, repo_mock, user_id):
+    # revoke_by_user_id прошёл, но commit упал — ошибка идёт наверх.
+    repo_mock.revoke_by_user_id.return_value = 1
+    repo_mock.commit.side_effect = DBError()
+
+    with pytest.raises(DBError):
+        await service.revoke_all(user_id)
+
+    repo_mock.revoke_by_user_id.assert_awaited_once()
+
+
+# --- revoke logs -----------------------------------------------------------
+
+
+async def test_revoke_token_logs_warning_on_not_found(
+    service, repo_mock, user_id, logs
+):
+    # При TokenNotFound в логе должны быть action и reason.
+    family_id = uuid4()
+    repo_mock.revoke_single.return_value = False
+
+    with pytest.raises(TokenNotFound):
+        await service.revoke_token(user_id, family_id)
+
+    record = _find_log(logs, action="revoke_single", reason="token_not_found")
+    assert record["extra"]["layer"] == "core"
+    assert record["extra"]["entity"] == "token"
+
+
+async def test_revoke_all_logs_warning_on_empty(service, repo_mock, user_id, logs):
+    # При TokenNotFound в логе должны быть action и reason.
+    repo_mock.revoke_by_user_id.return_value = 0
+
+    with pytest.raises(TokenNotFound):
+        await service.revoke_all(user_id)
+
+    record = _find_log(logs, action="revoke_list", reason="family_not_found_in_db")
+    assert record["extra"]["layer"] == "core"
+    assert record["extra"]["entity"] == "token"
 
 
 # --- decode ----------------------------------------------------------------
@@ -342,9 +388,7 @@ async def test_decode_refresh_token_returns_dto(service, jwt_mock, active_token)
     assert result == active_token
 
 
-@pytest.mark.parametrize(
-    "method_name", ["decode_access_token", "decode_refresh_token"]
-)
+@pytest.mark.parametrize("method_name", ["decode_access_token", "decode_refresh_token"])
 async def test_decode_expired_token_raises(service, jwt_mock, method_name):
     # Срок действия истёк — доменная TokenExpired, а не ошибка PyJWT.
     jwt_mock.decode.side_effect = ExpiredSignatureError("expired")
@@ -353,9 +397,7 @@ async def test_decode_expired_token_raises(service, jwt_mock, method_name):
         getattr(service, method_name)("token")
 
 
-@pytest.mark.parametrize(
-    "method_name", ["decode_access_token", "decode_refresh_token"]
-)
+@pytest.mark.parametrize("method_name", ["decode_access_token", "decode_refresh_token"])
 async def test_decode_invalid_token_raises(service, jwt_mock, method_name):
     # Битая подпись/формат — TokenInvalid.
     jwt_mock.decode.side_effect = InvalidTokenError("invalid")
@@ -403,18 +445,18 @@ async def test_list_active_refresh_tokens_returns_repo_result(
     service, repo_mock, user_id, active_token
 ):
     # Сервис не фильтрует и не сортирует: это уже сделал репозиторий.
-    repo_mock.find_active_tokens.return_value = [active_token]
+    repo_mock.find_active.return_value = [active_token]
 
     result = await service.list_active_refresh_tokens(user_id)
 
     assert result == [active_token]
-    repo_mock.find_active_tokens.assert_awaited_once_with(user_id)
+    repo_mock.find_active.assert_awaited_once_with(user_id)
     repo_mock.find_by_jti.assert_not_awaited()
 
 
 async def test_list_active_refresh_tokens_empty(service, repo_mock, user_id):
     # Пустой список — нормальный результат, не None.
-    repo_mock.find_active_tokens.return_value = []
+    repo_mock.find_active.return_value = []
 
     assert await service.list_active_refresh_tokens(user_id) == []
 
@@ -423,23 +465,20 @@ async def test_list_active_refresh_tokens_propagates_db_error(
     service, repo_mock, user_id
 ):
     # Ошибку БД переводит RepoBase, сервис её не глотает.
-    repo_mock.find_active_tokens.side_effect = DBError()
+    repo_mock.find_active.side_effect = DBError()
 
     with pytest.raises(DBError):
         await service.list_active_refresh_tokens(user_id)
 
 
-async def test_list_active_refresh_tokens_does_not_touch_cache_or_jwt(
-    service, repo_mock, cache_mock, jwt_mock, user_id
+async def test_list_active_refresh_tokens_does_not_touch_jwt(
+    service, repo_mock, jwt_mock, user_id
 ):
-    # Список сессий читается из БД и не должен ходить в Redis или JWT.
-    repo_mock.find_active_tokens.return_value = []
+    # Список сессий читается из БД и не должен ходить в JWT.
+    repo_mock.find_active.return_value = []
 
     await service.list_active_refresh_tokens(user_id)
 
-    cache_mock.get.assert_not_awaited()
-    cache_mock.add.assert_not_awaited()
-    cache_mock.delete.assert_not_awaited()
     jwt_mock.create.assert_not_called()
     jwt_mock.decode.assert_not_called()
 
@@ -462,18 +501,15 @@ async def test_rotate_revoked_logs_warning(service, repo_mock, logs):
     assert record["extra"]["jti"] == revoked.jti
 
 
-async def test_rotate_missing_logs_warning(
-    service, cache_mock, repo_mock, active_token, logs
-):
-    # Ненайденный jti логирует поиск в БД: action=find, как и в других местах.
+async def test_rotate_missing_logs_warning(service, repo_mock, active_token, logs):
+    # Ненайденный jti логирует rotate с reason=token_not_found.
     repo_mock.rotate_jti.return_value = False
-    cache_mock.get.return_value = None
     repo_mock.find_by_jti.return_value = None
 
     with pytest.raises(TokenNotFound):
         await service.rotate(active_token)
 
-    record = _find_log(logs, action="find", reason="token_not_found")
+    record = _find_log(logs, action="rotate", reason="token_not_found")
     assert record["extra"]["jti"] == active_token.jti
 
 

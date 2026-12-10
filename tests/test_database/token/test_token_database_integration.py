@@ -213,10 +213,10 @@ async def test_family_id_is_unique(token_repo, sample_user):
 
 async def test_find_active_tokens_empty(token_repo, sample_user):
     # У пользователя нет сессий: это пустой список, а не None.
-    assert await token_repo.find_active_tokens(sample_user.user_id) == []
+    assert await token_repo.find_active(sample_user.user_id) == []
 
 
-async def test_find_active_tokens_returns_only_active(
+async def test_find_active_returns_only_active(
     token_repo, db_session, sample_user
 ):
     # В выборку попадает только живая сессия: revoked и expired отсекаются.
@@ -255,13 +255,13 @@ async def test_find_active_tokens_returns_only_active(
         device_id="other-device",
     )
 
-    result = await token_repo.find_active_tokens(sample_user.user_id)
+    result = await token_repo.find_active(sample_user.user_id)
 
     assert [token.jti for token in result] == [active.jti]
     assert result[0].device_id == "active-device"
 
 
-async def test_find_active_tokens_excludes_revoked(token_repo, sample_user):
+async def test_find_active_excludes_revoked(token_repo, sample_user):
     # Отозванная сессия не должна попадать в активные, даже если срок не вышел.
     now = datetime.now(timezone.utc)
     await _add_token(
@@ -271,10 +271,10 @@ async def test_find_active_tokens_excludes_revoked(token_repo, sample_user):
         revoked=True,
     )
 
-    assert await token_repo.find_active_tokens(sample_user.user_id) == []
+    assert await token_repo.find_active(sample_user.user_id) == []
 
 
-async def test_find_active_tokens_excludes_expired(token_repo, sample_user):
+async def test_find_active_excludes_expired(token_repo, sample_user):
     # Просроченная сессия неактивна, даже если revoked=False.
     now = datetime.now(timezone.utc)
     await _add_token(
@@ -283,10 +283,10 @@ async def test_find_active_tokens_excludes_expired(token_repo, sample_user):
         exp=now - timedelta(seconds=1),
     )
 
-    assert await token_repo.find_active_tokens(sample_user.user_id) == []
+    assert await token_repo.find_active(sample_user.user_id) == []
 
 
-async def test_find_active_tokens_excludes_other_users(
+async def test_find_active_excludes_other_users(
     token_repo, db_session, sample_user
 ):
     # Чужие сессии не должны утекать в список текущего пользователя.
@@ -301,10 +301,10 @@ async def test_find_active_tokens_excludes_other_users(
         exp=now + timedelta(days=1),
     )
 
-    assert await token_repo.find_active_tokens(sample_user.user_id) == []
+    assert await token_repo.find_active(sample_user.user_id) == []
 
 
-async def test_find_active_tokens_orders_newest_first(token_repo, sample_user):
+async def test_find_active_orders_newest_first(token_repo, sample_user):
     # Список сессий показываем от новых к старым, независимо от порядка вставки.
     now = datetime.now(timezone.utc)
 
@@ -327,7 +327,7 @@ async def test_find_active_tokens_orders_newest_first(token_repo, sample_user):
         exp=now + timedelta(days=1),
     )
 
-    result = await token_repo.find_active_tokens(sample_user.user_id)
+    result = await token_repo.find_active(sample_user.user_id)
 
     assert [token.jti for token in result] == [
         newest.jti,
@@ -336,7 +336,7 @@ async def test_find_active_tokens_orders_newest_first(token_repo, sample_user):
     ]
 
 
-async def test_find_active_tokens_returns_full_dto(token_repo, sample_user):
+async def test_find_active_returns_full_dto(token_repo, sample_user):
     # Проверяем, что репозиторий не теряет поля при сборке DTO.
     now = datetime.now(timezone.utc)
     token = await _add_token(
@@ -347,7 +347,7 @@ async def test_find_active_tokens_returns_full_dto(token_repo, sample_user):
         device_id="pixel-9",
     )
 
-    result = await token_repo.find_active_tokens(sample_user.user_id)
+    result = await token_repo.find_active(sample_user.user_id)
 
     assert result == [token]
     assert result[0].revoked is False

@@ -5,7 +5,6 @@ import pytest
 from sqlalchemy import event, func, select, update
 from sqlalchemy.exc import OperationalError
 
-from app.cache.token_cache import TokenCache
 from app.config import settings
 from app.core.exceptions import (
     DBError,
@@ -20,15 +19,15 @@ from app.database.repositories.token import TokenRepo
 from app.utils.jwt import JWTOperations
 from tests.factories import make_token, make_user
 
-# Интеграция TokenService с настоящими Postgres, Redis и JWT.
-# Транзакция БД и ключи Redis откатываются/чистятся после каждого теста.
+# Интеграция TokenService с настоящими Postgres и JWT.
+# Транзакция БД откатывается после каждого теста.
 pytestmark = [pytest.mark.integration]
 
 
 async def test_issue_tokens_persists_refresh_session(
-    token_service, db_session, redis_client, sample_user
+    token_service, db_session, sample_user
 ):
-    # После issue_tokens сессия должна быть и в БД, и в кэше.
+    # После issue_tokens сессия должна быть в БД.
     tokens = await token_service.issue_tokens(sample_user.user_id, "device-1")
 
     assert tokens.access_token
@@ -46,13 +45,6 @@ async def test_issue_tokens_persists_refresh_session(
     assert stored.device_id == "device-1"
     assert stored.family_created_at == dto.family_created_at
 
-    cached = await TokenCache(
-        redis_client, ttl=settings.REFRESH_TOKEN_LIFETIME
-    ).get(dto)
-    assert cached is not None
-    assert cached.jti == dto.jti
-    assert cached.user_id == sample_user.user_id
-
     access_payload = token_service.decode_access_token(tokens.access_token)
     assert access_payload["type"] == "access"
     assert access_payload["sub"] == str(sample_user.user_id)
@@ -69,9 +61,7 @@ async def test_issue_tokens_creates_unique_jti(token_service, sample_user):
     assert first_dto.jti != second_dto.jti
 
 
-async def test_rotate_moves_head_of_family(
-    token_service, db_session, redis_client, sample_user
-):
+async def test_rotate_moves_head_of_family(token_service, db_session, sample_user):
     # Ротация двигает голову семьи: jti новый, family_id прежний.
     first = await token_service.issue_tokens(sample_user.user_id, "device-1")
     old_dto = token_service.decode_refresh_token(first.refresh_token)
@@ -88,20 +78,12 @@ async def test_rotate_moves_head_of_family(
     assert await repo.find_by_jti(old_dto.jti) is None
     assert await repo.find_by_jti(new_dto.jti) is not None
 
-    cache = TokenCache(redis_client, ttl=settings.REFRESH_TOKEN_LIFETIME)
-    # Ключ кэша — семья, а не jti: после ротации под ним лежит новая голова.
-    cached = await cache.get(old_dto)
-    assert cached is not None
-    assert cached.jti == new_dto.jti
-
     # Повторный refresh со старым токеном — это replay: старого jti больше нет.
     with pytest.raises(TokenNotFound):
         await token_service.rotate(old_dto)
 
 
-async def test_rotate_keeps_family_created_at(
-    token_service, db_session, sample_user
-):
+async def test_rotate_keeps_family_created_at(token_service, db_session, sample_user):
     # Ротация двигает голову, но время начала семьи остаётся прежним.
     first = await token_service.issue_tokens(sample_user.user_id, "device-1")
     dto = token_service.decode_refresh_token(first.refresh_token)
@@ -135,24 +117,124 @@ async def test_rotate_keeps_single_row(token_service, db_session, sample_user):
     assert await TokenRepo(db_session).find_by_jti(dto.jti) is not None
 
 
-async def test_rotate_revoked_token(
-    token_service, db_session, redis_client, sample_user
-):
-    # Отзываем сессию в БД и убираем устаревшую копию из кэша.
+async def test_rotate_revoked_token(token_service, db_session, sample_user):
+    # Отзываем сессию в БД — rotate должен упасть с TokenRevoked.
     tokens = await token_service.issue_tokens(sample_user.user_id, "device-1")
     dto = token_service.decode_refresh_token(tokens.refresh_token)
 
-    # find_by_jti отдаёт DTO, а не ORM-строку, поэтому revoke делаем через UPDATE.
     await db_session.execute(
-        update(RefreshTokens)
-        .where(RefreshTokens.jti == dto.jti)
-        .values(revoked=True)
+        update(RefreshTokens).where(RefreshTokens.jti == dto.jti).values(revoked=True)
     )
-    await db_session.flush()
-    await TokenCache(redis_client, ttl=settings.REFRESH_TOKEN_LIFETIME).delete(dto)
+    await db_session.commit()
 
     with pytest.raises(TokenRevoked):
         await token_service.rotate(dto)
+
+
+# --- revoke_token ----------------------------------------------------------
+
+
+async def test_revoke_token_revokes_in_db(token_service, db_session, sample_user):
+    # После revoke_token токен должен быть revoked в БД.
+    tokens = await token_service.issue_tokens(sample_user.user_id, "device-1")
+    dto = token_service.decode_refresh_token(tokens.refresh_token)
+
+    await token_service.revoke_token(sample_user.user_id, dto.family_id)
+
+    stored = await TokenRepo(db_session).find_by_jti(dto.jti)
+    assert stored is not None
+    assert stored.revoked is True
+    assert stored.revoked_reason == "logout"
+    assert stored.revoked_at is not None
+
+
+async def test_revoke_token_twice_raises_not_found(token_service, sample_user):
+    # Повторный отзыв того же токена — TokenNotFound.
+    tokens = await token_service.issue_tokens(sample_user.user_id, "device-1")
+    dto = token_service.decode_refresh_token(tokens.refresh_token)
+
+    await token_service.revoke_token(sample_user.user_id, dto.family_id)
+
+    with pytest.raises(TokenNotFound):
+        await token_service.revoke_token(sample_user.user_id, dto.family_id)
+
+
+async def test_revoke_token_wrong_family_raises_not_found(token_service, sample_user):
+    # Несуществующий family_id — TokenNotFound.
+    with pytest.raises(TokenNotFound):
+        await token_service.revoke_token(sample_user.user_id, uuid4())
+
+
+async def test_revoke_token_other_user_raises_not_found(
+    token_service, db_session, sample_user
+):
+    # Чужой токен нельзя отозвать — TokenNotFound.
+    other = make_user()
+    db_session.add(other)
+    await db_session.flush()
+
+    tokens = await token_service.issue_tokens(other.user_id, "device-1")
+    dto = token_service.decode_refresh_token(tokens.refresh_token)
+
+    with pytest.raises(TokenNotFound):
+        await token_service.revoke_token(sample_user.user_id, dto.family_id)
+
+
+# --- revoke_all ------------------------------------------------------------
+
+
+async def test_revoke_all_revokes_all_tokens(token_service, db_session, sample_user):
+    # revoke_all отзывает все активные токены пользователя.
+    t1 = await token_service.issue_tokens(sample_user.user_id, "device-1")
+    t2 = await token_service.issue_tokens(sample_user.user_id, "device-2")
+    dto1 = token_service.decode_refresh_token(t1.refresh_token)
+    dto2 = token_service.decode_refresh_token(t2.refresh_token)
+
+    await token_service.revoke_all(sample_user.user_id)
+
+    repo = TokenRepo(db_session)
+    assert (await repo.find_by_jti(dto1.jti)).revoked is True
+    assert (await repo.find_by_jti(dto2.jti)).revoked is True
+
+
+async def test_revoke_all_keeps_family(token_service, db_session, sample_user):
+    # Токен с keep_family_id остаётся активным.
+    t1 = await token_service.issue_tokens(sample_user.user_id, "device-1")
+    t2 = await token_service.issue_tokens(sample_user.user_id, "device-2")
+    dto1 = token_service.decode_refresh_token(t1.refresh_token)
+    dto2 = token_service.decode_refresh_token(t2.refresh_token)
+
+    await token_service.revoke_all(sample_user.user_id, keep_family_id=dto1.family_id)
+
+    repo = TokenRepo(db_session)
+    assert (await repo.find_by_jti(dto1.jti)).revoked is False
+    assert (await repo.find_by_jti(dto2.jti)).revoked is True
+
+
+async def test_revoke_all_nothing_to_revoke_raises(token_service, sample_user):
+    # У пользователя нет токенов — TokenNotFound.
+    with pytest.raises(TokenNotFound):
+        await token_service.revoke_all(sample_user.user_id)
+
+
+async def test_revoke_all_keeps_other_users_tokens(
+    token_service, db_session, sample_user
+):
+    # revoke_all не трогает токены других пользователей.
+    other = make_user()
+    db_session.add(other)
+    await db_session.flush()
+
+    t1 = await token_service.issue_tokens(sample_user.user_id, "device-1")
+    t2 = await token_service.issue_tokens(other.user_id, "device-2")
+    dto1 = token_service.decode_refresh_token(t1.refresh_token)
+    dto2 = token_service.decode_refresh_token(t2.refresh_token)
+
+    await token_service.revoke_all(sample_user.user_id)
+
+    repo = TokenRepo(db_session)
+    assert (await repo.find_by_jti(dto1.jti)).revoked is True
+    assert (await repo.find_by_jti(dto2.jti)).revoked is False
 
 
 # --- list_active_refresh_tokens --------------------------------------------
@@ -299,9 +381,7 @@ async def test_decode_invalid_token_raises(token_service):
         token_service.decode_access_token("not-a-jwt")
 
 
-async def test_decode_refresh_token_rejects_access_type(
-    token_service, sample_user
-):
+async def test_decode_refresh_token_rejects_access_type(token_service, sample_user):
     # Access-токен нельзя использовать как refresh.
     now = datetime.now(timezone.utc)
     token = JWTOperations(settings.JWT_SECRET, "HS256").create(

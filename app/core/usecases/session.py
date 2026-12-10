@@ -35,15 +35,14 @@ class SessionUseCase:
                 for s in tokens
             ]
 
-    async def logout_by_id(self, token_dto: RefreshTokenDTO, family_id: UUID) -> None:
+    async def logout_by_id(self, user_id: UUID, family_id: UUID) -> None:
         with logger.contextualize(usecase='session', step='logout_by_id'):
-            return await self._token_service.revoke_token(token_dto, family_id)
+            return await self._token_service.revoke_token(user_id, family_id)
 
     async def logout_all(
         self,
-        token_dto: RefreshTokenDTO,
+        user_id: UUID,
         keep_family_id: UUID | None = None,
-    ) -> None: ...
-        #with logger.contextualize(usecase='session', step='logout_by_id'):
-            #return await self._token_service.revoke_tokens(token_dto, clear_family_ids)
-            
+    ) -> None:
+        with logger.contextualize(usecase='session', step='logout_all'):
+            return await self._token_service.revoke_all(user_id, keep_family_id)

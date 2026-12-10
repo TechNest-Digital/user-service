@@ -4,10 +4,6 @@ from fastapi import Depends, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.cache.client import get_redis
-from app.cache.token_cache import AbstractTokenCache, TokenCache
-
-# from app.cache.user_cache import AbstractUserCache, UserCache
 from app.config import settings
 from app.core.exceptions import TokenNotFound
 from app.core.services.token import TokenService
@@ -28,15 +24,6 @@ def get_token_repo(db: AsyncSession = Depends(get_db)) -> TokenRepo:
     return TokenRepo(db)
 
 
-# --- cache ---
-async def get_token_cache() -> AbstractTokenCache:
-    return TokenCache(await get_redis(), settings.REFRESH_TOKEN_LIFETIME)
-
-
-# async def get_user_cache() -> AbstractUserCache:
-#    return UserCache(await get_redis())
-
-
 # --- utils ---
 def get_jwt_utility() -> JWTOperations:
     return JWTOperations(settings.JWT_SECRET, algorithm='HS256')
@@ -45,11 +32,9 @@ def get_jwt_utility() -> JWTOperations:
 # --- services ---
 def get_token_service(
     repo: TokenRepo = Depends(get_token_repo),
-    cache: AbstractTokenCache = Depends(get_token_cache),
     jwt_ops: JWTOperations = Depends(get_jwt_utility),
 ) -> TokenService:
     return TokenService(
-        cache,
         repo,
         jwt_ops,
         settings.REFRESH_TOKEN_LIFETIME,

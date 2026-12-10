@@ -18,8 +18,7 @@ from app.utils.logger import logger
 class TokenService:
     """Жизненный цикл токенов: выпуск, разбор и одноразовая ротация."""
 
-    def __init__(self, cache, repo, jwt, refresh_lifetime: int, access_lifetime: int):
-        self._cache = cache
+    def __init__(self, repo, jwt, refresh_lifetime: int, access_lifetime: int):
         self._repo = repo
         self._jwt = jwt
         self._refresh_lifetime = refresh_lifetime
@@ -32,8 +31,7 @@ class TokenService:
         dto = self._build_refresh_dto(user_id, device_id)
 
         await self._repo.add(dto)
-        await self._repo.commit()  # БД фиксируем раньше кэша: она источник истины
-        await self._cache.add(dto)  # кэш может отстать — это допустимо
+        await self._repo.commit()
 
         return TokensDTO(
             access_token=self._encode_access(user_id),
@@ -67,33 +65,55 @@ class TokenService:
         )
 
         if not rotated:
-            stored = await self._get_refresh_token(old_token)
+            stored = await self._repo.find_by_jti(old_token.jti)
+
+            if not stored:
+                log.warning('failed', reason='token_not_found', jti=old_token.jti)
+                raise TokenNotFound()
+
             if stored.revoked:
                 log.warning('failed', reason='token_revoked', jti=old_token.jti)
                 raise TokenRevoked()
-        # Старый ключ убираем до commit: если Redis упал, UPDATE откатится.
-        await self._cache.delete(old_token, ignore=False)
+
+            if stored.exp <= datetime.now(timezone.utc):
+                log.warning('failed', reason='token_expired', jti=old_token.jti)
+                raise TokenExpired()
+
+            log.warning('failed', reason='token_not_rotatable', jti=old_token.jti)
+            raise TokenRevoked()
+
         await self._repo.commit()
-        # Новый ключ пишем после commit: БД — источник истины.
-        await self._cache.add(new_dto)
 
         log.debug('ok', jti=new_dto.jti)
         return TokensDTO(access_token=new_access, refresh_token=new_refresh)
 
     # --- public: get ----------------------------------------------------
     async def list_active_refresh_tokens(self, user_id: UUID) -> list[RefreshTokenDTO]:
-        return await self._repo.find_active_tokens(user_id)
+        return await self._repo.find_active(user_id)
 
     # --- public: revoke ----------------------------------------------------
-    async def revoke_token(
-        self, token_dto: RefreshTokenDTO, family_id: UUID
-    ) -> None:
-        pass
+    async def revoke_token(self, user_id: UUID, family_id: UUID) -> None:
+        log = logger.bind(layer='core', entity='token', action='revoke_single')
+        result_db = await self._repo.revoke_single(user_id, family_id)
+        if not result_db:
+            log.warning('failed', reason='token_not_found')
+            raise TokenNotFound()
 
-    async def revoke_tokens(
-        self, token_dto: RefreshTokenDTO, family_ids: list[UUID]
+        await self._repo.commit()
+
+    async def revoke_all(
+        self, user_id: UUID, keep_family_id: UUID | None = None
     ) -> None:
-        pass
+
+        log = logger.bind(
+            layer='core', entity='token', action='revoke_list', user_id=user_id
+        )
+        result = await self._repo.revoke_by_user_id(user_id, keep_family_id)
+        if not result:
+            log.warning('failed', reason='family_not_found_in_db')
+            raise TokenNotFound
+
+        await self._repo.commit()
 
     # --- public: decode ----------------------------------------------------
 
@@ -184,21 +204,3 @@ class TokenService:
                 "type": "refresh",
             }
         )
-
-    # --- private: storage --------------------------------------------------
-
-    async def _get_refresh_token(self, token_dto: RefreshTokenDTO) -> RefreshTokenDTO:
-        # Быстрый путь — кэш. Он может хранить устаревший revoked,
-        # поэтому при любом отзыве (logout) запись из кэша нужно удалять.
-        token = await self._cache.get(token_dto)
-        if token and token.jti == token_dto.jti:
-            return token
-
-        token = await self._repo.find_by_jti(token_dto.jti)
-        if not token:
-            logger.bind(layer='core', entity='token', action='find').warning(
-                'failed', reason='token_not_found', jti=token_dto.jti
-            )
-            raise TokenNotFound()
-
-        return token

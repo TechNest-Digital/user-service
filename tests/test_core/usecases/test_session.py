@@ -119,7 +119,7 @@ async def test_refresh_revoked_token_raises_and_logs_warning(
         .values(revoked=True)
     )
     await db_session.flush()
-    await TokenCache(redis_client, ttl=settings.REFRESH_TOKEN_LIFETIME).delete(dto)
+    await TokenCache(redis_client, ttl=settings.REFRESH_TOKEN_LIFETIME).delete(dto.user_id, dto.family_id)
 
     with pytest.raises(TokenRevoked):
         await usecase.refresh(dto)

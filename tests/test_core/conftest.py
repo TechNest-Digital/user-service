@@ -6,7 +6,6 @@ import redis.asyncio as aioredis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from app.cache.token_cache import TokenCache
 from app.config import settings
 from app.core.services.token import TokenService
 from app.database.models import Users
@@ -50,49 +49,18 @@ async def db_session(db_engine: AsyncEngine) -> AsyncGenerator[AsyncSession, Non
 
 
 @pytest.fixture
-async def redis_client() -> AsyncGenerator[aioredis.Redis, None]:
-    """Реальный Redis; skip, если он недоступен."""
-    client = aioredis.Redis(
-        host=REDIS_HOST,
-        port=REDIS_PORT,
-        db=REDIS_DB,
-        decode_responses=True,
-    )
-    try:
-        await client.ping()
-    except Exception as exc:
-        await client.aclose()
-        pytest.skip(f"Redis is not available: {exc}")
-    yield client
-    await client.aclose()
-
-
-@pytest.fixture
-async def redis_namespace(redis_client: aioredis.Redis) -> AsyncGenerator[UUID, None]:
-    """Уникальный user_id на тест; после теста чистим только его ключи."""
-    user_id = uuid4()
-    yield user_id
-    pattern = f"token:refresh:{user_id}:*"
-    keys = [key async for key in redis_client.scan_iter(match=pattern)]
-    if keys:
-        await redis_client.delete(*keys)
-
-
-@pytest.fixture
-async def sample_user(db_session: AsyncSession, redis_namespace: UUID) -> Users:
-    """Пользователь, чьи ключи из Redis удалятся после теста."""
-    # user_id совпадает с redis_namespace, поэтому cleanup сам найдёт все токены.
-    user = make_user(user_id=redis_namespace)
+async def sample_user(db_session: AsyncSession) -> Users:
+    """Пользователь для тестов."""
+    user = make_user()
     db_session.add(user)
     await db_session.flush()
     return user
 
 
 @pytest.fixture
-def token_service(db_session: AsyncSession, redis_client: aioredis.Redis) -> TokenService:
-    """Реальный TokenService на тестовых Postgres, Redis и JWT."""
+def token_service(db_session: AsyncSession) -> TokenService:
+    """Реальный TokenService на тестовых Postgres и JWT."""
     return TokenService(
-        cache=TokenCache(redis_client, ttl=settings.REFRESH_TOKEN_LIFETIME),
         repo=TokenRepo(db_session),
         jwt=JWTOperations(settings.JWT_SECRET, "HS256"),
         refresh_lifetime=settings.REFRESH_TOKEN_LIFETIME,

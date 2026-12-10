@@ -48,7 +48,7 @@ class TokenRepo(RepoBase):
         row = await self._one(select(RefreshTokens).where(RefreshTokens.jti == jti))
         return RefreshTokenDTO.model_validate(row) if row else None
 
-    async def find_active_tokens(self, user_id: UUID) -> list[RefreshTokenDTO]:
+    async def find_active(self, user_id: UUID) -> list[RefreshTokenDTO]:
         rows = await self._all(
             select(RefreshTokens)
             .where(
@@ -67,11 +67,14 @@ class TokenRepo(RepoBase):
         )
         return result.rowcount > 0
 
-    async def revoke_single_token(self, jti: UUID, reason: str = 'rotated') -> bool:
+    async def revoke_single(
+        self, user_id: UUID, family_id: UUID, reason: str = 'logout'
+    ) -> bool:
         result = await self._execute(
             update(RefreshTokens)
             .where(
-                RefreshTokens.jti == jti,
+                RefreshTokens.family_id == family_id,
+                RefreshTokens.user_id == user_id,
                 RefreshTokens.revoked.is_(False),
             )
             .values(
@@ -82,3 +85,16 @@ class TokenRepo(RepoBase):
             action='revoke',
         )
         return result.rowcount > 0
+
+    async def revoke_by_user_id(
+        self, user_id: UUID, keep_family_id: UUID | None = None
+    ) -> int:
+        result = await self._execute(
+            update(RefreshTokens)
+            .where(RefreshTokens.user_id == user_id)
+            .where(RefreshTokens.family_id != keep_family_id)
+            .where(RefreshTokens.revoked.is_(False))
+            .values(revoked=True, revoked_at=func.now(), revoked_reason='logout'),
+            action='revoke_by_user_id',
+        )
+        return result.rowcount
